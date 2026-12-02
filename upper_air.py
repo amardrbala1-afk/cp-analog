@@ -49,7 +49,6 @@ def main():
             keys=[k for k,(_,lev) in SPECS.items() if lev in wb.level.values]
             return {**fingerprint(wb,t,keys),**fingerprint(ar,t,[k for k in SPECS if k not in keys])}
         return fingerprint(ar,t)
-   
     for offset in (0, 3, 7, 14, 21, 28):
         ref_date = (issue - pd.Timedelta(days=offset)).strftime('%Y-%m-%d')
         print('Trying reference:', ref_date, flush=True)
