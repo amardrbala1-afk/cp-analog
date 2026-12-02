@@ -1,5 +1,9 @@
 """Operational cloud producer; GitHub runner only. Output contains real data or explicit errors."""
 import argparse, json, os, re, time, hashlib, io, tempfile
+import resource, faulthandler
+faulthandler.enable()
+for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from urllib.parse import urljoin
@@ -18,6 +22,12 @@ FP=[(60,-30),(45,-30),(60,10),(45,10),(55,40),(40,30),(35,35),(30,35),(45,50)]
 WPTS=POINTS+FP
 SESSION=requests.Session(); SESSION.headers['User-Agent']='CP-ANALOG-research/3.0'
 def log(*a):print(*a,flush=True)
+def resources():
+    try:
+        avail=next(x.split()[1] for x in Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemAvailable:'))
+        return f'RSS peak={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.0f} MiB; available={int(avail)/1024:.0f} MiB'
+    except Exception:
+        return 'memory stats unavailable' 
 def http(url,params=None):
     for i in range(3):
         try:
@@ -35,7 +45,7 @@ def cached(key,fn):
 
 def arrjson(x):
     x=np.asarray(x,dtype=float);return np.where(np.isfinite(x),np.round(x,5),None).tolist()
-def archive_indices():
+def archive_indices(refresh=False):
     """Update like-for-like sources. Reject incompatible history or stale data; retain bundled data."""
     s=Path('index.html').read_text();data=json.loads(re.search(r'<script[^>]*id="data"[^>]*>(.*?)</script>',s,re.S)[1]);status={}
     if Path('data/v3_indices.json').exists():
@@ -44,6 +54,13 @@ def archive_indices():
             for k,v in old.items():
                 if k in data and v['start']==data[k]['start'] and v['daily']==data[k]['daily'] and len(v['values'])>=len(data[k]['values']):data[k]=v
         except Exception as e:log('Prior index report not usable',str(e)[:160])
+    if not refresh:
+        log('Index network refresh skipped for diagnostic run; using retained/bundled archive')
+        for k,v in data.items():
+            last=max(i for i,x in enumerate(v['values']) if x is not None)
+            end=pd.date_range(v['start'],periods=last+1,freq='D' if v['daily'] else 'MS')[-1]
+            status[k]={'state':'retained','last':str(end.date()),'note':'Live refresh disabled for this run'}
+        return data,status
     def apply(k,rows,source):
         old=data[k];d={str(t)[:10]:float(v) for t,v in rows if np.isfinite(v) and abs(v)<90};old_dates=pd.date_range(old['start'],periods=len(old['values']),freq='D' if old['daily'] else 'MS');oldvalid={str(t.date()):v for t,v in zip(old_dates,old['values']) if v is not None};oldend=max(oldvalid)
         overlap=sorted(set(d)&set(oldvalid)); recent=overlap[-min(len(overlap),240):]
@@ -53,8 +70,10 @@ def archive_indices():
         merged={**oldvalid,**{t:v for t,v in d.items() if t>oldend}}
         ts=pd.date_range(old['start'],max(merged),freq='D' if old['daily'] else 'MS');data[k]={**old,'values':[merged.get(str(t.date())) for t in ts]};status[k]={'state':'checked','last':max(merged),'source':source}
     def group(keys,fn):
+        log("Index source:", ",".join(keys))
         try:fn()
         except Exception as e:
+            log('Index source failed:', ','.join(keys),str(e)[:250])
             for k in keys:
                 if k not in status:status[k]={'state':'bundled','error':str(e)[:250]}
     for k,l in [('AO','z1000'),('NAO','z500'),('PNA','z500')]:
@@ -113,10 +132,14 @@ def archive_indices():
     return data,status
 
 class Reader:
-    def __init__(self):self.wb=self.open(WB);self.ar=self.open(AR)
+    def __init__(self):
+        log('Opening WeatherBench2',resources());self.wb=self.open(WB)
+        log('WeatherBench2 opened',resources())
+        log('Opening ARCO ERA5',resources());self.ar=self.open(AR)
+        log('ARCO ERA5 opened',resources())
     @staticmethod
     def open(url):
-        ds=xr.open_zarr(url,storage_options={'token':'anon'},chunks={});start=ds.attrs.get('valid_time_start');stop=ds.attrs.get('valid_time_stop_era5t',ds.attrs.get('valid_time_stop'))
+        ds=xr.open_zarr(url,storage_options={'token':'anon'},chunks=None);start=ds.attrs.get('valid_time_start');stop=ds.attrs.get('valid_time_stop_era5t',ds.attrs.get('valid_time_stop'))
         if start and stop:ds=ds.sel(time=slice(start,stop))
         return ds
     def source(self,times,key):
@@ -125,16 +148,28 @@ class Reader:
             if var in ds and (lev is None or lev in ds.level.values) and np.datetime64(times[0])>=ds.time.values[0] and np.datetime64(times[-1])<=ds.time.values[-1]:return ds
         raise KeyError(key+' not in archive or time range')
     def extract(self,key,times,pts):
-        var,lev,div,*_=SPECS[key];ds=self.source(times,key);a=ds[var].sel(time=times)
+        var,lev,div,*_=SPECS[key];ds=self.source(times,key)
+        lat=np.asarray([x[0] for x in pts]);lon=np.asarray([x[1] for x in pts])
+        if np.min(ds.longitude.values)>=0:lon=lon%360
+        lat_idx=ds.indexes['latitude'].get_indexer(lat,method='nearest')
+        lon_idx=ds.indexes['longitude'].get_indexer(lon,method='nearest')
+        ti=ds.indexes['time'].get_indexer(times)
+        if np.any(ti<0):raise KeyError('Missing exact timestamps for '+key)
+        la,li=np.unique(lat_idx,return_inverse=True);lo,lj=np.unique(lon_idx,return_inverse=True)
+        a=ds[var]
         if lev is not None:a=a.sel(level=lev)
-        lat=np.array([x[0] for x in pts]);lon=np.array([x[1] for x in pts]);lon=lon%360 if ds.longitude.min().item()>=0 else lon
-        q=a.sel(latitude=xr.DataArray(lat,dims='point'),longitude=xr.DataArray(lon,dims='point'),method='nearest').transpose('time','point').load().values/div
-        return q
+        # One time slice at a time; orthogonal selection and gather the original paired points.
+        rows=[]
+        for j in ti:
+            slab=a.isel(time=int(j),latitude=la,longitude=lo).transpose('latitude','longitude').load().values
+            rows.append(slab[li,lj]/div)
+        return np.stack(rows)
     def fingerprint(self,anchor,lag):
         times=pd.date_range(pd.Timestamp(anchor)-pd.Timedelta(days=12+lag)+pd.Timedelta(hours=12),periods=7,freq='D');raw={r:{} for r in REGIONS};omitted=[]
         for k in CORE+['SP','SST','SNOW','PV']:
             regs=['polar'] if k in ['Z10','U10'] else ['wide','med','levant'];pts=list(dict.fromkeys(p for r in regs for p in grid_points(r)));idx={p:i for i,p in enumerate(pts)}
             try:
+                log("Field",anchor,k,"points",len(pts),resources())
                 a=self.extract(k,times,pts)
                 if np.isfinite(a).mean()<(.12 if k=='SST' else .90):raise ValueError('incomplete '+k+' '+anchor)
                 for r in regs:
@@ -203,9 +238,11 @@ def future_cost(f,w,upper):
     return float(np.mean(parts)) if parts else None
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--issue',default='');p.add_argument('--gap',type=int,default=1);p.add_argument('--horizon',type=int,default=30);p.add_argument('--first',type=int,default=1979);p.add_argument('--shift',type=int,choices=[0,7],default=0);p.add_argument('--out',default='data/v3_latest.json');a=p.parse_args();issue=a.issue or datetime.now(timezone.utc).date().isoformat();date.fromisoformat(issue);now=datetime.now(timezone.utc).date().isoformat()
+    p=argparse.ArgumentParser();p.add_argument('--issue',default='');p.add_argument('--gap',type=int,default=1);p.add_argument('--horizon',type=int,default=30);p.add_argument('--first',type=int,default=1979);p.add_argument('--shift',type=int,choices=[0,7],default=0);p.add_argument('--out',default='data/v3_latest.json');p.add_argument('--refresh-indices',action='store_true');a=p.parse_args();issue=a.issue or datetime.now(timezone.utc).date().isoformat();date.fromisoformat(issue);now=datetime.now(timezone.utc).date().isoformat()
     if issue>now or not 1<=a.gap<=30 or not 7<=a.horizon<=90 or not 1979<=a.first<=2000:raise ValueError('Invalid job parameters')
-    log('V3',issue,'forecast',dateshift(issue,a.gap),'horizon',a.horizon);series,updates=archive_indices();dump({'series':series,'status':updates},'data/v3_indices.json')
+    log('V3',issue,'forecast',dateshift(issue,a.gap),'horizon',a.horizon)
+    log('Stage: indices',resources());series,updates=archive_indices(a.refresh_indices or os.getenv('CP_V3_REFRESH_INDICES')=='1');dump({'series':series,'status':updates},'data/v3_indices.json')
+    log('Stage: indices complete',resources())
     reader=Reader();errors={};ref=None
     for lag in (0,3,7,14,21,28):
         try:log('Reference extra lag',lag);ref,omitted=reader.fingerprint(issue,lag);break
@@ -223,9 +260,11 @@ def main():
                     q,_=reader.fingerprint(t,lag);return {r:{k:arrjson(v) for k,v in x.items()} for r,x in q.items()}
                 raw=cached('fp3a|'+t+'|'+str(lag),produce);pool[t]=Fingerprint(t,{r:{k:np.asarray(v,float) for k,v in x.items()} for r,x in raw.items()});bases[t]=(y,sh)
             except Exception as e:errors[t]={'physical':str(e)[:220]};continue
-            try:weather[t]=history(t,a.gap,a.horizon)
+            try:
+                log("Weather archive",t,resources());weather[t]=history(t,a.gap,a.horizon)
             except Exception as e:errors.setdefault(t,{})['weather']=str(e)[:220]
     if len(set(y for y,_ in bases.values()))<15:raise RuntimeError('Fewer than 15 historical seasons. Previous publication retained.')
+    log("Stage: live forecast",resources())
     fs,ferrors=live_future(issue,a.gap,a.horizon) if issue==now else ({},{'live':'Historical issue: live forecasts prohibited'})
     def make_rows(refdate,fp,sub,live=False):
         c,used=climate_scores(series,refdate,list(sub));phys,fields=physical_scores(fp,sub);rr=[]
@@ -240,6 +279,7 @@ def main():
                 costs['future']=future_cost(fs,weather.get(t),upper) if ('ifs' not in fs or upper is not None) and ('ec46' not in fs or t in weather) else None
             rr.append({'anchor':t,'year':y,'shift':sh,'costs':costs})
         return rr,fields,used
+    log("Stage: physical scoring",resources())
     rows,fields,used=make_rows(issue,ref,pool,True)
     cases=[]
     for t,(y,sh) in bases.items():
@@ -248,6 +288,7 @@ def main():
         sub={d:v for d,v in pool.items() if bases[d][0]<y and dateshift(d,a.gap+a.horizon-1)<t}
         if len(sub)<10:continue
         log('Hindcast',t);rr,_,_=make_rows(t,pool[t],sub);cases.append({'issue':t,'rows':rr})
+    log("Stage: verification",resources())
     bt=verify(cases,weather)
     weights=dict(DEFAULT);active=[k for k in weights if any(r['costs'].get(k) is not None for r in rows)];weights={k:v for k,v in weights.items() if k in active};s=sum(weights.values());weights={k:v/s for k,v in weights.items()}
     chosen=select(rows,weights)
