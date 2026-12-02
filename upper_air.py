@@ -49,11 +49,44 @@ def main():
             keys=[k for k,(_,lev) in SPECS.items() if lev in wb.level.values]
             return {**fingerprint(wb,t,keys),**fingerprint(ar,t,[k for k in SPECS if k not in keys])}
         return fingerprint(ar,t)
-    ref=read(job['issue']);out={};errors={}
+   
+    for offset in (0, 3, 7, 14, 21, 28):
+        ref_date = (issue - pd.Timedelta(days=offset)).strftime('%Y-%m-%d')
+        print('Trying reference:', ref_date, flush=True)
+        try:
+            ref = read(ref_date)
+            break
+        except (ValueError, KeyError) as e:
+            if isinstance(e, ValueError) and not str(e).startswith('incomplete '):
+                raise
+            print(str(e), flush=True)
+    else:
+        raise RuntimeError('No complete ERA5 reference within 28 extra days')
+
+    out = {}
+    errors = {}
     for t in anchors:
-        print('Reading',t,flush=True)
-        try:out[t]=read(t)
-        except Exception as e:errors[t]=str(e)
-    if len(out)<3:raise RuntimeError('Fewer than 3 complete fingerprints: '+str(errors))
-    Path(a.out).write_text(json.dumps({'schema':'cp-field-v2','issue':job['issue'],'reference':ref,'candidates':out,'errors':errors,'sources':[WB,AR],'sampling':'7 days at 12 UTC ending issue-6; nearest common coordinates; geopotential converted to gpm'},allow_nan=False))
-if __name__=='__main__':main()
+        shifted = (pd.Timestamp(t) - pd.Timedelta(days=offset)).strftime('%Y-%m-%d')
+        print('Reading', t, 'using', shifted, flush=True)
+        try:
+            out[t] = read(shifted)
+        except Exception as e:
+            errors[t] = str(e)
+
+    if len(out) < 3:
+        raise RuntimeError('Fewer than 3 complete fingerprints: ' + str(errors))
+
+    Path(a.out).write_text(json.dumps({
+        'schema': 'cp-field-v2',
+        'issue': job['issue'],
+        'reference': ref,
+        'candidates': out,
+        'errors': errors,
+        'sources': [WB, AR],
+        'extra_lag_days': offset,
+        'reference_window_end': (issue - pd.Timedelta(days=6+offset)).strftime('%Y-%m-%d'),
+        'sampling': '7 days at 12 UTC; same lag for reference and candidates'
+    }, allow_nan=False))
+
+if __name__ == '__main__':
+    main()
