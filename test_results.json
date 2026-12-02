@@ -1,0 +1,16 @@
+{
+  "best": 2015,
+  "rank1982": 7,
+  "train": 15,
+  "test": 11,
+  "tuned": 0.3720190121131679,
+  "original": 0.34843973315715876,
+  "baseline": 0.45215918964016516,
+  "weights": {
+    "Atlantic": 20,
+    "Pacific": 20,
+    "MJO": 20,
+    "QBO": 20,
+    "Indian": 20
+  }
+}
