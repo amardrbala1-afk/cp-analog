@@ -1,0 +1,77 @@
+name: CP-ANALOG V3 Physical Engine
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: 'UTC issue YYYY-MM-DD (empty = today)'
+        required: false
+        default: ''
+      gap:
+        description: 'Days from issue to forecast start'
+        default: '1'
+        required: true
+      horizon:
+        description: 'Forecast days (7–90)'
+        default: '30'
+        required: true
+      shift:
+        description: 'Seasonal offsets (0 or 7; 7 triples workload)'
+        type: choice
+        options: ['0', '7']
+        default: '0'
+  schedule:
+    - cron: '20 5 * * 1,4'
+permissions:
+  contents: write
+concurrency:
+  group: cp-analog-v3-publish
+  cancel-in-progress: false
+jobs:
+  physical:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install 'numpy>=1.26,<3' 'pandas>=2.2,<4' 'xarray>=2025.1' 'zarr>=3,<4' gcsfs 'dask[array]' requests h5py scikit-learn
+      - name: Restore compact archive cache
+        uses: actions/cache@v4
+        with:
+          path: .v3_cache
+          key: v3-cache-${{ github.run_id }}
+          restore-keys: v3-cache-
+      - name: Run local numerical tests
+        run: python -m unittest -v test_v3
+      - name: Compute real physical analogs and verification
+        env:
+          ISSUE: ${{ inputs.issue || '' }}
+          GAP: ${{ inputs.gap || '1' }}
+          HORIZON: ${{ inputs.horizon || '30' }}
+          SHIFT: ${{ inputs.shift || '0' }}
+        run: python -u v3_cloud.py --issue "$ISSUE" --gap "$GAP" --horizon "$HORIZON" --shift "$SHIFT"
+      - name: Preserve report as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp-analog-v3-report
+          path: |
+            data/v3_latest.json
+            data/v3_indices.json
+          if-no-files-found: error
+      - name: Publish current report to repository
+        if: github.ref == 'refs/heads/main'
+        env:
+          ISSUE: ${{ inputs.issue || '' }}
+        run: |
+          if [ -n "$ISSUE" ] && [ "$ISSUE" != "$(date -u +%F)" ]; then
+            echo 'Historical report retained as artifact only.'
+            exit 0
+          fi
+          git config user.name 'cp-analog-bot'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/v3_latest.json data/v3_indices.json
+          git diff --cached --quiet || git commit -m 'Update CP-ANALOG V3 report'
+          git pull --rebase origin main
+          git push origin HEAD:main
