@@ -1,0 +1,47 @@
+
+name: ERA5 Upper Air Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: 'Issue date YYYY-MM-DD'
+        required: true
+      anchors:
+        description: 'Candidate dates separated by commas'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  fingerprints:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install libraries
+        run: pip install "xarray>=2025.1" "zarr>=3" gcsfs numpy pandas
+
+      - name: Calculate ERA5 fingerprints
+        env:
+          ISSUE: ${{ inputs.issue }}
+          ANCHORS: ${{ inputs.anchors }}
+        run: |
+          if [ -f upper_air.py ]; then
+            python upper_air.py --issue "$ISSUE" --anchors "$ANCHORS"
+          else
+            python air.py --issue "$ISSUE" --anchors "$ANCHORS"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp_upper
+          path: cp_upper.json
+          if-no-files-found: error
