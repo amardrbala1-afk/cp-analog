@@ -1,0 +1,171 @@
+name: CP-ANALOG V5
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: 'Issue date YYYY-MM-DD; blank = today UTC'
+        default: ''
+        type: string
+      gap:
+        description: 'Forecast start offset in days (1–15)'
+        default: '1'
+        type: string
+      horizon:
+        description: 'Forecast horizon in days (7–60)'
+        default: '30'
+        type: string
+      shift:
+        description: 'Historical search window (days)'
+        type: choice
+        options: ['0', '7', '14']
+        default: '0'
+      settings:
+        description: 'Settings JSON copied from V5; {} = automatic'
+        default: '{}'
+        type: string
+      maps:
+        description: 'Render map atlas'
+        type: boolean
+        default: true
+      highres:
+        description: 'Native 0.25° Levant maps (expensive)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '30 6 * * 1,4'
+permissions:
+  contents: read
+concurrency:
+  group: cp-analog-v5
+  cancel-in-progress: false
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'numpy>=1.26,<3' 'pandas>=2.2,<4' 'xarray>=2025.1' 'zarr>=3,<4' gcsfs requests h5py 'dask[array]'
+      - uses: actions/cache@v4
+        with:
+          path: .v3_cache
+          key: cp-core-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cp-core-
+            v4-fp-
+            v3-cache-
+      - name: Scientific analysis
+        env:
+          ISSUE: ${{ inputs.issue || '' }}
+          GAP: ${{ inputs.gap || '1' }}
+          HORIZON: ${{ inputs.horizon || '30' }}
+          SHIFT: ${{ inputs.shift || '0' }}
+          SETTINGS: ${{ inputs.settings || '{}' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Scheduled runs retain published manual controls and horizon, if any.
+          if [ "$EVENT" = schedule ] && [ -f data/cp_latest.json ]; then
+            SETTINGS=$(python -c 'import json;print(json.dumps(json.load(open("data/cp_latest.json"))["settings"],separators=(",",":")))')
+            GAP=$(python -c 'import json;print(json.load(open("data/cp_latest.json"))["gap"])')
+            HORIZON=$(python -c 'import json;print(json.load(open("data/cp_latest.json"))["horizon"])')
+            SHIFT=$(python -c 'import json;print(json.load(open("data/cp_latest.json"))["coverage"]["shift"])')
+          fi
+          python -u cp_engine.py --issue "$ISSUE" --gap "$GAP" --horizon "$HORIZON" --shift "$SHIFT" --settings "$SETTINGS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp-core
+          path: |
+            data/cp_latest.json
+            data/cp_indices.json
+          if-no-files-found: error
+  maps:
+    needs: core
+    if: github.event_name == 'schedule' || inputs.maps
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        field: [z500, t850, mslp, rain, t2m, jet, ivt]
+        region: [europe, levant]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cp-core
+          path: data
+      - run: pip install 'numpy>=2,<3' pandas 'xarray>=2025.1' 'zarr>=3,<4' gcsfs matplotlib 'basemap>=2,<3' pillow
+      - uses: actions/cache@v4
+        with:
+          path: .v4_map_cache
+          key: cp-map-${{ matrix.region }}-${{ matrix.field }}-${{ inputs.highres }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cp-map-${{ matrix.region }}-${{ matrix.field }}-${{ inputs.highres }}-
+            v4-map-${{ matrix.region }}-${{ matrix.field }}-${{ inputs.highres }}-
+      - name: Render archive fields
+        env:
+          HIGHRES: ${{ inputs.highres }}
+          REGION: ${{ matrix.region }}
+          FIELD: ${{ matrix.field }}
+        run: |
+          RES=1.5
+          if [ "$REGION" = levant ] && [ "$HIGHRES" = true ]; then RES=0.25; fi
+          python -u cp_maps.py --region "$REGION" --field "$FIELD" --resolution "$RES"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp-map-${{ matrix.region }}-${{ matrix.field }}
+          path: cp_maps_out
+          if-no-files-found: error
+  publish:
+    needs: [core, maps]
+    if: always() && needs.core.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cp-core
+          path: data
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: cp-map-*
+          path: incoming
+          merge-multiple: true
+      - name: Publish report and exact matching maps together
+        run: |
+          python - <<'PY'
+          import json,shutil
+          from pathlib import Path
+          r=json.loads(Path('data/cp_latest.json').read_text()); out=Path('data/cp_maps'); src=Path('incoming')
+          m={'schema':'cp-analog-v5-maps','issue':r['issue'],'report_generated_at':r['generated_at'],'entries':[],'errors':{}}
+          if out.exists():shutil.rmtree(out)
+          out.mkdir(parents=True)
+          for region in ('europe','levant'):
+              for field in ('z500','t850','mslp','rain','t2m','jet','ivt'):
+                  k=f'{region}_{field}'; p=src/(k+'.json')
+                  if not p.exists():m['errors'][k]='No map artifact';continue
+                  a=json.loads(p.read_text())
+                  if a.get('issue')!=r['issue'] or a.get('report_generated_at')!=r['generated_at']:m['errors'][k]='Report mismatch';continue
+                  if a.get('errors'):m['errors'][k]=a['errors']
+                  for e in a['entries']:
+                      n=e['file']; f=src/n
+                      if Path(n).name!=n or not n.endswith('.png') or not f.is_file():continue
+                      shutil.copyfile(f,out/n);m['entries'].append(e)
+          (out/'manifest.json').write_text(json.dumps(m,allow_nan=False,separators=(',',':')))
+          print('Published maps:',len(m['entries']),'errors:',len(m['errors']))
+          PY
+          git config user.name cp-analog-bot
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A data/cp_latest.json data/cp_indices.json data/cp_maps
+          git diff --cached --quiet || git commit -m 'Publish CP-ANALOG V5 analysis and atlas'
+          git pull --rebase origin main
+          git push origin HEAD:main
