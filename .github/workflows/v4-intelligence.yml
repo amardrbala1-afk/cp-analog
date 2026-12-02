@@ -1,0 +1,139 @@
+name: CP-ANALOG V4 Intelligence
+on:
+  workflow_dispatch:
+    inputs:
+      shift:
+        description: 'Search ± days; 0 first run, 7 or 14 extended'
+        type: choice
+        options: ['0', '7', '14']
+        default: '0'
+      maps:
+        description: 'Generate maps after core report'
+        type: boolean
+        default: true
+      highres:
+        description: 'Levant native 0.25° (expensive; use after first run)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: cp-analog-v4
+  cancel-in-progress: false
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install scientific libraries
+        run: pip install 'numpy>=1.26,<3' 'pandas>=2.2,<4' 'xarray>=2025.1' 'zarr>=3,<4' gcsfs requests h5py scikit-learn 'dask[array]'
+      - uses: actions/cache@v4
+        with:
+          path: .v3_cache
+          key: v4-fp-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            v4-fp-
+            v3-cache-
+      - name: Numerical checks
+        run: python -m unittest -v test_v4
+      - name: Build independent rain and temperature analogs
+        env:
+          SHIFT: ${{ inputs.shift || '0' }}
+        run: python -u v4_cloud.py --shift "$SHIFT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v4-core
+          path: data/v4_latest.json
+          if-no-files-found: error
+  publish-core:
+    needs: core
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v4-core
+          path: data
+      - name: Publish new V4 report without touching V3
+        run: |
+          git config user.name cp-analog-bot
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/v4_latest.json
+          git diff --cached --quiet || git commit -m 'Publish CP-ANALOG V4 report'
+          git pull --rebase origin main
+          git push origin HEAD:main
+  maps:
+    needs: core
+    if: inputs.maps
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        field: [z500, t850, mslp, rain, t2m, jet, ivt]
+        region: [europe, levant]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: v4-core
+          path: data
+      - name: Install map libraries
+        run: pip install 'numpy>=2,<3' pandas 'xarray>=2025.1' 'zarr>=3,<4' gcsfs matplotlib 'basemap>=2,<3' pillow
+      - uses: actions/cache@v4
+        with:
+          path: .v4_map_cache
+          key: v4-map-${{ matrix.region }}-${{ matrix.field }}-${{ inputs.highres }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: v4-map-${{ matrix.region }}-${{ matrix.field }}-${{ inputs.highres }}-
+      - name: Render true archive grids
+        env:
+          HIGHRES: ${{ inputs.highres }}
+          REGION: ${{ matrix.region }}
+          FIELD: ${{ matrix.field }}
+        run: |
+          RES=1.5
+          if [ "$REGION" = levant ] && [ "$HIGHRES" = true ]; then RES=0.25; fi
+          python -u v4_maps.py --region "$REGION" --field "$FIELD" --resolution "$RES"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v4-map-${{ matrix.region }}-${{ matrix.field }}
+          path: v4_maps_out
+          if-no-files-found: error
+  publish-maps:
+    needs: [core, publish-core, maps]
+    if: always() && needs.core.result == 'success' && needs.publish-core.result == 'success' && inputs.maps && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: v4-core
+          path: core-report
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: v4-map-*
+          path: incoming
+          merge-multiple: true
+      - name: Merge map manifest and publish only this run's maps
+        run: |
+          python v4_publish.py
+          git config user.name cp-analog-bot
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A data/v4_maps
+          git diff --cached --quiet || git commit -m 'Publish V4 map atlas'
+          git pull --rebase origin main
+          git push origin HEAD:main
