@@ -69,7 +69,7 @@ const today=()=>date(new Date().toISOString().slice(0,10));
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function req(url,p={}){let ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),45000);try{let r=await fetch(url+(Object.keys(p).length?'?'+new URLSearchParams(p):''),{signal:ctl.signal});if(!r.ok)throw Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(timer)}}
 const archiveURL='https://archive-api.open-meteo.com/v1/archive',seasonURL='https://seasonal-api.open-meteo.com/v1/seasonal';
-function locParams(points){return {latitude:points.map(x=>x[0]).join(','),longitude:points.map(x=>x[1]).join(','),timezone:'GMT',cell_selection:'nearest',elevation:'nan'}}
+function locParams(points){return {latitude:points.map(x=>x[0]).join(','),longitude:points.map(x=>x[1]).join(','),timezone:'GMT',cell_selection:'nearest',elevation:points.map(()=> 'nan').join(',')}}
 function asList(j,n){let a=Array.isArray(j)?j:[j];if(a.length!==n)throw Error('رد غير مكتمل للمواقع');return a}
 function dailySeries(j,k,a,b){let d=j.daily;if(!d?.time||!Array.isArray(d[k])||d.time.length!==b-a+1||d[k].length!==d.time.length||d.time.some((x,i)=>date(x)!==a+i))throw Error('سلسلة ERA5 غير مكتملة: '+k);return {daily:true,base:a,values:d[k].map(v=>finite(v)?v:null)}}
 async function history(points,a,b,vars){if(b>today()-6)throw Error('الفترة التاريخية حديثة جدًا بالنسبة لـ ERA5');let j=await req(archiveURL,{...locParams(points),start_date:iso(a),end_date:iso(b),daily:vars.join(','),models:'era5'});return asList(j,points.length).map(x=>Object.fromEntries(vars.map(k=>[k,dailySeries(x,k,a,b)])))}
